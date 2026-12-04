@@ -17,18 +17,27 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from deskmind.capture.controller import QuickCaptureController
+from deskmind.capture.hotkey import (
+    DEFAULT_CAPTURE_HOTKEY,
+    HotkeyCheckResult,
+    HotkeyStatus,
+)
+from deskmind.capture.ocr_service import ScreenshotOcrResult, check_ocr_engine_status
 from deskmind.collectors.manager import MonitorManager
 from deskmind.collectors.models import (
     AdapterReadResult,
     AppMonitorSnapshot,
     ConnectionState,
     IncrementalPollResult,
+    MessageDirection,
     UIACapabilityLevel,
 )
 from deskmind.core.events import AppEventBus
 from deskmind.services.settings_service import SettingsService
 from deskmind.ui.icons import app_badge_pixmap, lucide_icon, lucide_pixmap
 from deskmind.ui.tokens import LIGHT_TOKENS
+from deskmind.ui.widgets.hotkey_edit_dialog import HotkeyEditDialog
 from deskmind.ui.widgets.toggle_switch import ToggleSwitch
 from deskmind.ui.widgets.wechat_roi_dialog import WeChatRoiDialog
 
@@ -64,11 +73,13 @@ class MonitorPage(QWidget):
         monitor_manager: MonitorManager,
         event_bus: AppEventBus,
         parent: QWidget | None = None,
+        quick_capture_controller: QuickCaptureController | None = None,
     ) -> None:
         super().__init__(parent)
         self.settings_service = settings_service
         self.monitor_manager = monitor_manager
         self.event_bus = event_bus
+        self.quick_capture_controller = quick_capture_controller
         self.app_checks: dict[str, ToggleSwitch] = {}
         self._cards: dict[str, _AppCardRefs] = {}
         self._syncing_ui = False
@@ -81,6 +92,16 @@ class MonitorPage(QWidget):
         self.monitor_manager.incremental_poll_completed.connect(
             self._on_incremental_poll_completed
         )
+        if self.quick_capture_controller is not None:
+            self.quick_capture_controller.hotkey_status_changed.connect(
+                self._render_hotkey_status
+            )
+            self.quick_capture_controller.capture_completed.connect(
+                self._on_quick_capture_completed
+            )
+            self.quick_capture_controller.history_updated.connect(
+                self._render_recent_capture_section
+            )
         self.load_settings()
 
         # 启动后异步检测各软件运行状态与窗口列表（绝不阻塞 UI）
@@ -97,6 +118,9 @@ class MonitorPage(QWidget):
         root = QVBoxLayout(content)
         root.setContentsMargins(20, 14, 20, 18)
         root.setSpacing(12)
+
+        # 独立区域：全局快捷键截图识别设置与状态
+        root.addWidget(self._build_quick_capture_card(content))
 
         # 顶部总控与隐私声明条
         top_card = QFrame(content)
@@ -216,6 +240,145 @@ class MonitorPage(QWidget):
 
         scroll.setWidget(content)
         outer.addWidget(scroll)
+
+    def _build_quick_capture_card(self, parent: QWidget) -> QFrame:
+        """构建独立的全局快捷键截图识别设置区域（不破坏原有软件监控卡片）。"""
+        t = LIGHT_TOKENS
+        card = QFrame(parent)
+        card.setObjectName("SurfaceCard")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(16, 13, 16, 13)
+        layout.setSpacing(10)
+
+        # Row 1: 标题、隐私说明与快捷截图总开关
+        head = QHBoxLayout()
+        head.setSpacing(10)
+
+        icon_lbl = QLabel(card)
+        icon_lbl.setPixmap(lucide_pixmap("crop", t.accent, 18))
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        q_title = QLabel("快捷截图识别（全局快捷键）", card)
+        q_title.setObjectName("SectionTitle")
+        q_sub = QLabel(
+            "按下全局快捷键后透明框选聊天消息区域，仅对选中区域做内存截图与本地 RapidOCR 识别，不落盘、不改剪贴板、不上传云端。",
+            card,
+        )
+        q_sub.setObjectName("MutedLabel")
+        q_sub.setWordWrap(True)
+        title_col.addWidget(q_title)
+        title_col.addWidget(q_sub)
+
+        switch_lbl = QLabel("快捷截图总开关", card)
+        switch_lbl.setStyleSheet(f"color: {t.text_secondary}; font-size: 12px; font-weight: 500;")
+        self.quick_capture_switch = ToggleSwitch(True, card)
+        self.quick_capture_switch.toggled.connect(self._on_quick_capture_toggled)
+
+        head.addWidget(icon_lbl)
+        head.addLayout(title_col, 1)
+        head.addWidget(switch_lbl)
+        head.addWidget(self.quick_capture_switch)
+        layout.addLayout(head)
+
+        sep = QFrame(card)
+        sep.setFixedHeight(1)
+        sep.setStyleSheet(f"background-color: {t.border_hairline};")
+        layout.addWidget(sep)
+
+        # Row 2: 当前快捷键 + 状态 + 修改/测试/立即截图
+        hk_row = QHBoxLayout()
+        hk_row.setSpacing(8)
+
+        hk_icon = QLabel(card)
+        hk_icon.setPixmap(lucide_pixmap("keyboard", t.text_secondary, 15))
+        hk_lbl = QLabel("当前快捷键", card)
+        hk_lbl.setStyleSheet(f"color: {t.text_secondary}; font-size: 12px;")
+
+        self.hotkey_value_badge = QLabel(DEFAULT_CAPTURE_HOTKEY, card)
+        self.hotkey_value_badge.setStyleSheet(
+            f"background-color: {t.bg_surface_subtle}; color: {t.text_primary}; "
+            f"border: 1px solid {t.border_strong}; border-radius: 6px; "
+            "padding: 3px 10px; font-size: 12px; font-weight: 700;"
+        )
+
+        self.hotkey_state_badge = QLabel("未检测", card)
+        self.hotkey_state_badge.setObjectName("BadgeUnconfigured")
+
+        self.edit_hotkey_btn = QPushButton("修改快捷键", card)
+        self.edit_hotkey_btn.setFixedHeight(27)
+        self.edit_hotkey_btn.clicked.connect(self._on_edit_hotkey_clicked)
+
+        self.test_hotkey_btn = QPushButton("测试快捷键", card)
+        self.test_hotkey_btn.setFixedHeight(27)
+        self.test_hotkey_btn.clicked.connect(self._on_test_hotkey_clicked)
+
+        self.start_capture_btn = QPushButton("立即框选截图", card)
+        self.start_capture_btn.setObjectName("PrimaryButton")
+        self.start_capture_btn.setFixedHeight(27)
+        self.start_capture_btn.clicked.connect(self._on_start_capture_clicked)
+
+        hk_row.addWidget(hk_icon)
+        hk_row.addWidget(hk_lbl)
+        hk_row.addWidget(self.hotkey_value_badge)
+        hk_row.addWidget(self.hotkey_state_badge)
+        hk_row.addStretch(1)
+        hk_row.addWidget(self.edit_hotkey_btn)
+        hk_row.addWidget(self.test_hotkey_btn)
+        hk_row.addWidget(self.start_capture_btn)
+        layout.addLayout(hk_row)
+
+        self.hotkey_feedback_lbl = QLabel("", card)
+        self.hotkey_feedback_lbl.setObjectName("MutedLabel")
+        self.hotkey_feedback_lbl.setWordWrap(True)
+        layout.addWidget(self.hotkey_feedback_lbl)
+
+        # Row 3: OCR 引擎状态 + 最近一次识别时间 + 截图与识别历史开关
+        meta_row = QHBoxLayout()
+        meta_row.setSpacing(10)
+
+        ocr_lbl = QLabel("OCR 引擎", card)
+        ocr_lbl.setStyleSheet(f"color: {t.text_secondary}; font-size: 12px;")
+        self.ocr_engine_badge = QLabel("检测中...", card)
+        self.ocr_engine_badge.setObjectName("BadgeUnconfigured")
+
+        self.last_capture_time_lbl = QLabel("最近一次识别：暂无", card)
+        self.last_capture_time_lbl.setObjectName("MutedLabel")
+
+        hist_lbl = QLabel("截图与识别历史", card)
+        hist_lbl.setStyleSheet(f"color: {t.text_secondary}; font-size: 12px;")
+        self.capture_history_switch = ToggleSwitch(False, card)
+        self.capture_history_switch.toggled.connect(self._on_capture_history_toggled)
+
+        self.clear_history_btn = QPushButton("清空历史", card)
+        self.clear_history_btn.setObjectName("GhostButton")
+        self.clear_history_btn.setFixedHeight(24)
+        self.clear_history_btn.clicked.connect(self._on_clear_capture_history)
+
+        meta_row.addWidget(ocr_lbl)
+        meta_row.addWidget(self.ocr_engine_badge)
+        meta_row.addWidget(self.last_capture_time_lbl)
+        meta_row.addStretch(1)
+        meta_row.addWidget(hist_lbl)
+        meta_row.addWidget(self.capture_history_switch)
+        meta_row.addWidget(self.clear_history_btn)
+        layout.addLayout(meta_row)
+
+        # Row 4: 最近识别结果只读摘要区（仅本地内存展示，受历史开关控制）
+        self.recent_capture_output = QPlainTextEdit(card)
+        self.recent_capture_output.setReadOnly(True)
+        self.recent_capture_output.setMinimumHeight(74)
+        self.recent_capture_output.setMaximumHeight(130)
+        self.recent_capture_output.setPlaceholderText(
+            "按下 Ctrl+Alt+Q 框选聊天区域完成本地 OCR 后，此处将显示最近一次识别摘要（未开启识别历史时仅在弹窗中即时展示）。"
+        )
+        self.recent_capture_output.setStyleSheet(
+            f"background-color: {t.bg_surface_subtle}; border: 1px solid {t.border_hairline}; "
+            f"border-radius: 7px; color: {t.text_primary}; font-size: 12px;"
+        )
+        layout.addWidget(self.recent_capture_output)
+
+        return card
 
     def _build_app_card(
         self,
@@ -439,6 +602,11 @@ class MonitorPage(QWidget):
         self._syncing_ui = True
         try:
             settings = self.settings_service.get_settings()
+            self.quick_capture_switch.setChecked(settings.quick_capture_enabled)
+            self.capture_history_switch.setChecked(settings.quick_capture_history_enabled)
+            self.hotkey_value_badge.setText(
+                settings.quick_capture_hotkey or DEFAULT_CAPTURE_HOTKEY
+            )
             self.master_check.setChecked(settings.monitor_enabled)
             self.app_checks["monitor_wechat"].setChecked(settings.monitor_wechat)
             self.app_checks["monitor_qq"].setChecked(settings.monitor_qq)
@@ -450,22 +618,179 @@ class MonitorPage(QWidget):
         finally:
             self._syncing_ui = False
 
+        self._render_ocr_engine_status()
+        if self.quick_capture_controller is not None:
+            self._render_hotkey_status(self.quick_capture_controller.get_hotkey_status())
+        else:
+            self._render_hotkey_status(
+                HotkeyCheckResult(
+                    ok=False,
+                    status=HotkeyStatus.DISABLED,
+                    shortcut=self.hotkey_value_badge.text(),
+                    message="未绑定快捷截图控制器",
+                )
+            )
+        self._render_recent_capture_section()
+
         for key, snap in self.monitor_manager.get_all_snapshots().items():
             self._render_snapshot(key, snap)
 
     def save_settings(self) -> None:
         settings = self.settings_service.get_settings()
+        settings.quick_capture_enabled = self.quick_capture_switch.isChecked()
+        settings.quick_capture_history_enabled = self.capture_history_switch.isChecked()
         settings.monitor_enabled = self.master_check.isChecked()
         settings.monitor_wechat = self.app_checks["monitor_wechat"].isChecked()
         settings.monitor_qq = self.app_checks["monitor_qq"].isChecked()
         settings.monitor_dingtalk = self.app_checks["monitor_dingtalk"].isChecked()
         settings.monitor_feishu = self.app_checks["monitor_feishu"].isChecked()
         self.settings_service.save_settings(settings)
+        if self.quick_capture_controller is not None:
+            self.quick_capture_controller.apply_settings()
         QMessageBox.information(
             self,
             "已保存",
-            "监控中心配置已保存（仅对已启用软件的指定窗口生效）。",
+            "监控中心与快捷截图配置已保存。",
         )
+
+    def _render_ocr_engine_status(self) -> None:
+        t = LIGHT_TOKENS
+        status = (
+            self.quick_capture_controller.get_ocr_engine_status()
+            if self.quick_capture_controller is not None
+            else check_ocr_engine_status()
+        )
+        if status.available:
+            self.ocr_engine_badge.setText(f"{status.engine_name} · {status.status_label}")
+            self.ocr_engine_badge.setStyleSheet(
+                f"background-color: {t.success_soft}; color: {t.success}; "
+                "border-radius: 5px; padding: 2px 8px; font-size: 11px; font-weight: 600;"
+            )
+        else:
+            self.ocr_engine_badge.setText(
+                f"RapidOCR {status.status_label}（{status.install_hint}）"
+            )
+            self.ocr_engine_badge.setStyleSheet(
+                f"background-color: {t.danger_soft}; color: {t.danger}; "
+                "border-radius: 5px; padding: 2px 8px; font-size: 11px; font-weight: 600;"
+            )
+        self.ocr_engine_badge.setToolTip(status.detail)
+
+    def _render_hotkey_status(self, res: HotkeyCheckResult) -> None:
+        t = LIGHT_TOKENS
+        if res.shortcut:
+            self.hotkey_value_badge.setText(res.shortcut)
+
+        style_map = {
+            HotkeyStatus.ACTIVE: (t.success_soft, t.success),
+            HotkeyStatus.CONFLICT: (t.danger_soft, t.danger),
+            HotkeyStatus.INVALID: (t.warning_soft, t.warning),
+            HotkeyStatus.ERROR: (t.danger_soft, t.danger),
+            HotkeyStatus.UNSUPPORTED: (t.warning_soft, t.warning),
+            HotkeyStatus.DISABLED: (t.bg_surface_subtle, t.text_secondary),
+        }
+        bg, fg = style_map.get(res.status, (t.bg_surface_subtle, t.text_secondary))
+        self.hotkey_state_badge.setText(res.status.label)
+        self.hotkey_state_badge.setStyleSheet(
+            f"background-color: {bg}; color: {fg}; border-radius: 5px; "
+            "padding: 2px 8px; font-size: 11px; font-weight: 600;"
+        )
+        self.hotkey_feedback_lbl.setText(res.message)
+
+    def _render_recent_capture_section(self) -> None:
+        settings = self.settings_service.get_settings()
+        ctrl = self.quick_capture_controller
+        last_at = ctrl.last_recognized_at if ctrl is not None else ""
+        self.last_capture_time_lbl.setText(
+            f"最近一次识别：{last_at}" if last_at else "最近一次识别：暂无"
+        )
+        self.clear_history_btn.setEnabled(
+            ctrl is not None and bool(ctrl.history)
+        )
+
+        if not settings.quick_capture_history_enabled:
+            if last_at:
+                self.recent_capture_output.setPlainText(
+                    f"[{last_at}] 已完成本地 OCR 识别（识别历史开关已关闭，不保留历史消息正文）。"
+                )
+            else:
+                self.recent_capture_output.clear()
+            return
+
+        if ctrl is None or not ctrl.history:
+            self.recent_capture_output.clear()
+            return
+
+        lines: list[str] = []
+        for idx, res in enumerate(ctrl.history[:5], start=1):
+            ts_short = res.captured_at[11:] if len(res.captured_at) >= 19 else res.captured_at
+            if not res.ok:
+                lines.append(f"[{ts_short}] 识别失败：{res.error}")
+                continue
+            low_note = f" · 低置信度 {res.low_confidence_count} 处" if res.low_confidence_count else ""
+            lines.append(
+                f"#{idx} [{ts_short}] 选区 {res.image_width}×{res.image_height}px · "
+                f"{len(res.messages)} 条消息 · {res.elapsed_ms:.0f}ms{low_note}"
+            )
+            for msg in res.messages[:4]:
+                sender = msg.sender if msg.sender is not None else "未知(null)"
+                m_ts = msg.timestamp if msg.timestamp is not None else "--:--"
+                dir_lbl = (
+                    "未知" if msg.direction == MessageDirection.UNKNOWN else msg.direction.label
+                )
+                warn = " [低置信度]" if msg.is_low_confidence else ""
+                lines.append(f"    • [{dir_lbl}] [{m_ts}] {sender}: {msg.content}{warn}")
+        self.recent_capture_output.setPlainText("\n".join(lines))
+
+    def _on_quick_capture_toggled(self, checked: bool) -> None:
+        if self._syncing_ui or self.quick_capture_controller is None:
+            return
+        res = self.quick_capture_controller.set_enabled(checked)
+        self._render_hotkey_status(res)
+
+    def _on_capture_history_toggled(self, checked: bool) -> None:
+        if self._syncing_ui or self.quick_capture_controller is None:
+            return
+        self.quick_capture_controller.set_history_enabled(checked)
+        self._render_recent_capture_section()
+
+    def _on_clear_capture_history(self) -> None:
+        if self.quick_capture_controller is not None:
+            self.quick_capture_controller.clear_history()
+
+    def _on_edit_hotkey_clicked(self) -> None:
+        if self.quick_capture_controller is None:
+            return
+        settings = self.settings_service.get_settings()
+        dlg = HotkeyEditDialog(
+            hotkey_manager=self.quick_capture_controller.hotkey_manager,
+            current_shortcut=settings.quick_capture_hotkey or DEFAULT_CAPTURE_HOTKEY,
+            parent=self,
+        )
+        if dlg.exec() == HotkeyEditDialog.DialogCode.Accepted:
+            res = self.quick_capture_controller.update_hotkey(dlg.selected_shortcut)
+            self._render_hotkey_status(res)
+            if not res.ok:
+                QMessageBox.warning(self, "快捷键设置失败", res.message)
+
+    def _on_test_hotkey_clicked(self) -> None:
+        if self.quick_capture_controller is None:
+            return
+        res = self.quick_capture_controller.test_current_hotkey()
+        self._render_hotkey_status(res)
+        if res.ok:
+            QMessageBox.information(self, "快捷键测试通过", res.message)
+        else:
+            QMessageBox.warning(self, "检测到快捷键冲突或异常", res.message)
+
+    def _on_start_capture_clicked(self) -> None:
+        if self.quick_capture_controller is None:
+            return
+        self.quick_capture_controller.trigger_capture()
+
+    def _on_quick_capture_completed(self, result: ScreenshotOcrResult) -> None:
+        _ = result
+        self._render_recent_capture_section()
 
     def _on_master_toggled(self, checked: bool) -> None:
         if self._syncing_ui:

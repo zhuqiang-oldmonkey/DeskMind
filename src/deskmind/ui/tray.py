@@ -10,6 +10,7 @@ class TrayController(QObject):
 
     show_main_requested = Signal()
     hide_main_requested = Signal()
+    quick_capture_requested = Signal()
     show_notes_requested = Signal()
     hide_notes_requested = Signal()
     quit_requested = Signal()
@@ -21,18 +22,22 @@ class TrayController(QObject):
         self._notified_minimize = False
 
         self.menu = QMenu()
+        self.action_quick_capture = QAction("快捷截图识别", self.menu)
         self.action_show_main = QAction("显示主窗口", self.menu)
         self.action_hide_main = QAction("隐藏主窗口", self.menu)
         self.action_show_notes = QAction("显示所有便签", self.menu)
         self.action_hide_notes = QAction("隐藏所有便签", self.menu)
         self.action_quit = QAction("退出程序", self.menu)
 
+        self.action_quick_capture.triggered.connect(self.quick_capture_requested.emit)
         self.action_show_main.triggered.connect(self.show_main_requested.emit)
         self.action_hide_main.triggered.connect(self.hide_main_requested.emit)
         self.action_show_notes.triggered.connect(self.show_notes_requested.emit)
         self.action_hide_notes.triggered.connect(self.hide_notes_requested.emit)
         self.action_quit.triggered.connect(self.quit_requested.emit)
 
+        self.menu.addAction(self.action_quick_capture)
+        self.menu.addSeparator()
         self.menu.addAction(self.action_show_main)
         self.menu.addAction(self.action_hide_main)
         self.menu.addSeparator()

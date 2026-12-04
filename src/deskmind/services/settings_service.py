@@ -60,6 +60,16 @@ class SettingsService:
             gemini_model=raw.get("gemini_model", defaults.gemini_model),
             ollama_base_url=raw.get("ollama_base_url", defaults.ollama_base_url),
             ollama_model=raw.get("ollama_model", defaults.ollama_model),
+            quick_capture_enabled=_to_bool(
+                raw.get("quick_capture_enabled"), defaults.quick_capture_enabled
+            ),
+            quick_capture_hotkey=raw.get(
+                "quick_capture_hotkey", defaults.quick_capture_hotkey
+            ),
+            quick_capture_history_enabled=_to_bool(
+                raw.get("quick_capture_history_enabled"),
+                defaults.quick_capture_history_enabled,
+            ),
             auto_start=_to_bool(raw.get("auto_start"), defaults.auto_start),
             note_default_on_top=_to_bool(
                 raw.get("note_default_on_top"), defaults.note_default_on_top
@@ -87,6 +97,11 @@ class SettingsService:
             "gemini_model": settings.gemini_model,
             "ollama_base_url": settings.ollama_base_url,
             "ollama_model": settings.ollama_model,
+            "quick_capture_enabled": str(settings.quick_capture_enabled).lower(),
+            "quick_capture_hotkey": settings.quick_capture_hotkey,
+            "quick_capture_history_enabled": str(
+                settings.quick_capture_history_enabled
+            ).lower(),
             "auto_start": str(settings.auto_start).lower(),
             "note_default_on_top": str(settings.note_default_on_top).lower(),
             "minimize_to_tray": str(settings.minimize_to_tray).lower(),

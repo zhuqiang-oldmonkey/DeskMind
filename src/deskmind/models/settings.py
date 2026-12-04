@@ -25,6 +25,11 @@ class AppSettings(BaseModel):
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:7b"
 
+    # 快捷截图识别配置（全局快捷键 + 局部内存截图 + 本地 RapidOCR）
+    quick_capture_enabled: bool = True
+    quick_capture_hotkey: str = "Ctrl+Alt+Q"
+    quick_capture_history_enabled: bool = False
+
     # 常规系统设置
     auto_start: bool = False
     note_default_on_top: bool = True

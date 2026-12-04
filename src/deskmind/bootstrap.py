@@ -6,6 +6,7 @@ from loguru import logger
 from PySide6.QtCore import QThreadPool
 from PySide6.QtWidgets import QApplication
 
+from deskmind.capture.controller import QuickCaptureController
 from deskmind.collectors.manager import MonitorManager
 from deskmind.core.config import get_app_data_dir, get_database_path, get_log_dir
 from deskmind.core.events import AppEventBus
@@ -63,6 +64,12 @@ class DeskMindApp:
             self.note_service, self.task_service, self.event_bus
         )
         self.monitor_manager = MonitorManager(self.settings_service, self.event_bus)
+        self.quick_capture_controller = QuickCaptureController(
+            settings_service=self.settings_service,
+            task_service=self.task_service,
+            note_manager=self.note_manager,
+            event_bus=self.event_bus,
+        )
         self.main_window = MainWindow(
             task_service=self.task_service,
             note_service=self.note_service,
@@ -73,6 +80,7 @@ class DeskMindApp:
             db_path=self.db_path,
             log_dir=self.log_dir,
             app_icon=self.app_icon,
+            quick_capture_controller=self.quick_capture_controller,
         )
         self.tray = TrayController(self.app_icon)
 
@@ -80,6 +88,9 @@ class DeskMindApp:
         self._stopped = False
 
     def _wire_signals(self) -> None:
+        self.tray.quick_capture_requested.connect(
+            self.quick_capture_controller.trigger_capture
+        )
         self.tray.show_main_requested.connect(self.main_window.show_and_activate)
         self.tray.hide_main_requested.connect(self.main_window.hide)
         self.tray.show_notes_requested.connect(self.note_manager.show_all_notes)
@@ -102,6 +113,7 @@ class DeskMindApp:
             return
         self._stopped = True
         logger.info("正在安全关闭 DeskMind...")
+        self.quick_capture_controller.shutdown()
         self.monitor_manager.shutdown()
         QThreadPool.globalInstance().waitForDone(2000)
         self.main_window.set_force_quit(True)

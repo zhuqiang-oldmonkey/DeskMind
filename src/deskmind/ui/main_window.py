@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from deskmind.capture.controller import QuickCaptureController
 from deskmind.collectors.manager import MonitorManager
 from deskmind.core.config import APP_VERSION
 from deskmind.core.events import AppEventBus
@@ -42,7 +43,7 @@ _PAGE_META: dict[str, tuple[str, str]] = {
     "tasks": ("我的任务", "统一管理全部工作任务与优先级"),
     "today": ("今日待办", "聚焦今天需要完成与逾期提醒的任务"),
     "notes": ("便签", "管理桌面悬浮便签的显示位置与置顶状态"),
-    "monitor": ("软件监控", "管理微信 PC、QQ、钉钉、飞书的指定窗口连接与 UIA 读取验证"),
+    "monitor": ("软件监控", "全局快捷键截图本地 OCR 识别与指定软件窗口监控中心"),
     "ai_settings": ("AI 设置", "任务识别模型与服务连接配置（预留）"),
     "settings": ("系统设置", "通用行为偏好、主题与本地存储位置"),
 }
@@ -65,6 +66,7 @@ class MainWindow(QMainWindow):
         db_path: Path,
         log_dir: Path,
         app_icon: QIcon,
+        quick_capture_controller: QuickCaptureController | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -90,7 +92,11 @@ class MainWindow(QMainWindow):
             note_service, task_service, note_manager, event_bus, self
         )
         self.monitor_page = MonitorPage(
-            settings_service, monitor_manager, event_bus, self
+            settings_service,
+            monitor_manager,
+            event_bus,
+            quick_capture_controller=quick_capture_controller,
+            parent=self,
         )
         self.ai_settings_page = AiSettingsPage(settings_service, event_bus, self)
         self.settings_page = SettingsPage(
